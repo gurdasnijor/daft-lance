@@ -93,6 +93,7 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         use_mem_wal: bool = False,
         compact_after_write: bool = True,
         checkpoint: IdempotentCommit | None = None,
+        transaction_properties: dict[str, str] | None = None,
     ) -> None:
         self._reject_unsupported_modes(mode, use_legacy_format)
         self._reject_namespace_mem_wal(namespace_impl, table_id, use_mem_wal)
@@ -115,6 +116,11 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
             raise NotImplementedError("Lance checkpoint writes currently support mode='append' only.")
         if checkpoint is not None and use_mem_wal:
             raise NotImplementedError("Lance checkpoint writes currently do not support use_mem_wal=True.")
+        if transaction_properties and (mode != "append" or use_mem_wal):
+            raise ValueError("transaction_properties requires a regular Lance append")
+        if transaction_properties and DAFT_IDEMPOTENCE_KEY in transaction_properties:
+            raise ValueError(f"{DAFT_IDEMPOTENCE_KEY} is reserved for checkpoint commits")
+        self._transaction_properties = dict(transaction_properties or {})
         self._checkpoint = checkpoint
         self._checkpoint_enabled = checkpoint is not None
         self._init_lance_knobs(
@@ -649,7 +655,7 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         if self._is_insert_overwrite:
             return self._finalize_insert_overwrite(fragments)
 
-        if self._mode == "append" and not fragments:
+        if self._mode == "append" and not fragments and not self._transaction_properties:
             # An empty append has no data to commit. Committing an empty Append
             # would add a new table version only to record that nothing was
             # appended -- version churn for readers that pin the latest version.
@@ -671,10 +677,13 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         assert self._table_uri is not None, "LanceDataSink.start() must run before finalize"
         # Unlike lance.dataset(), commit() requires a str base_uri even when a
         # namespace client is passed; the namespace kwargs only register the commit.
+        commit: lance.LanceOperation.BaseOperation | lance.Transaction = operation
+        if self._transaction_properties:
+            commit = lance.Transaction(self._version, operation, transaction_properties=self._transaction_properties)
         dataset = lance.LanceDataset.commit(
             self._table_uri,
-            operation,
-            read_version=self._version,
+            commit,
+            read_version=None if self._transaction_properties else self._version,
             storage_options=self._storage_options,
             **self._namespace_commit_kwargs,
         )
@@ -773,26 +782,16 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
             return self._dataset_stats_result(dataset)
 
         checkpointed_write_results = self._checkpointed_write_results()
-        if not checkpointed_write_results:
-            if write_results:
-                raise RuntimeError(
-                    "write_lance checkpoint did not stage any Lance write_results. "
-                    "Read the source with daft.CheckpointConfig using the same CheckpointStore."
-                )
-            return self._dataset_stats_result(dataset)
+        if not checkpointed_write_results and write_results:
+            raise RuntimeError(
+                "write_lance checkpoint did not stage any Lance write_results. "
+                "Read the source with daft.CheckpointConfig using the same CheckpointStore."
+            )
 
         fragments = list(chain.from_iterable(write_result.result for write_result in checkpointed_write_results))
-        # It is possible to recover WriteResult objects whose result lists contain no
-        # Lance fragments. For example, an input can reach the sink after all
-        # rows were filtered out, so Daft still has a completed checkpoint
-        # boundary but Lance did not create any physical fragment files.
-        #
-        # In that case there is no data change to append. We avoid creating a
-        # no-op Lance transaction because it would add a new table version only
-        # to record that nothing was appended. The useful recovery action is to
-        # mark the sealed checkpoint ids committed so these inputs are not
-        # returned as pending work again.
-        if not fragments:
+        # A filtered input can have staged keys and no files. Explicit transaction
+        # properties still have to land, even when the source range produced no rows.
+        if not fragments and not self._transaction_properties:
             if pending_ids:
                 self._checkpoint.store.mark_committed(pending_ids)
             return self._dataset_stats_result(dataset)
@@ -801,7 +800,10 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         transaction = lance.Transaction(
             self._dataset_version(dataset),
             operation,
-            transaction_properties={DAFT_IDEMPOTENCE_KEY: self._checkpoint.idempotence_key},
+            transaction_properties={
+                **self._transaction_properties,
+                DAFT_IDEMPOTENCE_KEY: self._checkpoint.idempotence_key,
+            },
         )
         assert self._table_uri is not None, "LanceDataSink.start() must run before finalize"
         committed_dataset = lance.LanceDataset.commit(

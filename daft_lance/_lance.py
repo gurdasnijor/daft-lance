@@ -878,6 +878,7 @@ def write_lance(
     schema: Schema | pa.Schema | None = None,
     *,
     overwrite_where: str | None = None,
+    transaction_properties: dict[str, str] | None = None,
     table_id: list[str] | None = None,
     namespace_impl: str | None = None,
     namespace_properties: dict[str, str] | None = None,
@@ -895,6 +896,9 @@ def write_lance(
             table and is not supported with ``use_mem_wal=True``.
         io_config: A custom IOConfig to use when accessing Lance data.
         schema: Desired schema to enforce during write; defaults to the DataFrame schema.
+        transaction_properties: Application metadata to commit with an append. A nonempty mapping
+            commits a version even when no fragments are produced. Read it with
+            ``dataset.read_transaction(version).transaction_properties``. Requires a single writer.
         overwrite_where: SQL predicate selecting the rows to replace. Required by, and only valid
             with, ``mode="insert_overwrite"``. Uses Lance's SQL filter dialect, e.g.
             ``"dt = DATE '2026-08-25'"``.
@@ -937,6 +941,7 @@ def write_lance(
         mode,
         io_config,
         overwrite_where=overwrite_where,
+        transaction_properties=transaction_properties,
         table_id=table_id,
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
