@@ -2,7 +2,7 @@ name: PR Test Suite
 
 on:
   push:
-    branches: [main]
+    branches: [verify-lance-reader]
   pull_request:
     branches: [main, empty-append-0.6.0]
 
