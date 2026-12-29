@@ -2,6 +2,18 @@
 
 Lance integration for [Daft](https://github.com/Eventual-Inc/Daft).
 
+## Fork builds
+
+Every push to [main](https://github.com/gurdasnijor/daft-lance/tree/main) runs
+[Connector wheel](.depot/workflows/wheel.yml) in Depot CI. Download the artifact
+for the commit to get the Python wheel, its source revision and SHA-256 checksum.
+Connector changes require no Rust build.
+
+The [Daft fork](https://github.com/gurdasnijor/Daft/tree/main) records the connector
+commit it tests in [uv.lock](https://github.com/gurdasnijor/Daft/blob/main/uv.lock).
+Its wheel jobs cover native checkpoint recovery on Linux and macOS. This repository
+tests the connector against stock Daft. Both builds produce CI artifacts only.
+
 ## Install
 
 ```

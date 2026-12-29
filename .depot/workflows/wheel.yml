@@ -1,0 +1,44 @@
+name: Connector wheel
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    runs-on: depot-ubuntu-24.04-4
+    timeout-minutes: 5
+    env:
+      DAFT_ANALYTICS_ENABLED: "0"
+      DAFT_RUNNER: native
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build the Python wheel from this commit
+        run: |
+          stamp="$(git log -1 --format=%ct.g%h --abbrev=10)"
+          sed -i "s/^version = \"\\(.*\\)\"/version = \"\\1+gurdasnijor.$stamp\"/" pyproject.toml
+          python -m pip wheel --no-deps . -w dist
+          git rev-parse HEAD > dist/SOURCE
+          (cd dist && sha256sum -- *.whl > SHA256SUMS)
+      - name: Test the installed wheel with released Daft
+        run: |
+          python -m pip install dist/*.whl daft==0.7.26 pylance==15.0.0 pyarrow==25.0.1 lance-namespace==0.13.0 pytest cloudpickle pandas
+          cp tests/io/lance/test_{append_properties,lance_writes,lance_delta}.py "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          python -I -m pytest -q -rs test_append_properties.py test_lance_delta.py \
+            test_lance_writes.py::test_lance_overwrite_replaces_string_schema \
+            test_lance_writes.py::test_empty_append_creates_no_new_version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: daft-lance-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
