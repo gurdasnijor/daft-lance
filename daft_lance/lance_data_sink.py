@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import pathlib
 import uuid
@@ -37,6 +38,7 @@ from daft_lance.namespace import (
 )
 
 DAFT_IDEMPOTENCE_KEY = "daft.idempotence-key"
+DAFT_CHECKPOINT_IDS = "daft.checkpoint-ids"
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -118,8 +120,9 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
             raise NotImplementedError("Lance checkpoint writes currently do not support use_mem_wal=True.")
         if transaction_properties and (mode != "append" or use_mem_wal):
             raise ValueError("transaction_properties requires a regular Lance append")
-        if transaction_properties and DAFT_IDEMPOTENCE_KEY in transaction_properties:
-            raise ValueError(f"{DAFT_IDEMPOTENCE_KEY} is reserved for checkpoint commits")
+        for key in (DAFT_IDEMPOTENCE_KEY, DAFT_CHECKPOINT_IDS):
+            if transaction_properties and key in transaction_properties:
+                raise ValueError(f"{key} is reserved for checkpoint commits")
         self._transaction_properties = dict(transaction_properties or {})
         self._checkpoint = checkpoint
         self._checkpoint_enabled = checkpoint is not None
@@ -798,13 +801,15 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
             return self._dataset_stats_result(dataset)
 
         operation = lance.LanceOperation.Append(fragments)
+        properties = {**self._transaction_properties, DAFT_IDEMPOTENCE_KEY: self._checkpoint.idempotence_key}
+        if self._transaction_properties:
+            # A later batch may start after a crash between commit and mark_committed.
+            # Its caller can reconcile exactly the IDs published with this progress.
+            properties[DAFT_CHECKPOINT_IDS] = json.dumps(pending_ids)
         transaction = lance.Transaction(
             self._dataset_version(dataset),
             operation,
-            transaction_properties={
-                **self._transaction_properties,
-                DAFT_IDEMPOTENCE_KEY: self._checkpoint.idempotence_key,
-            },
+            transaction_properties=properties,
         )
         assert self._table_uri is not None, "LanceDataSink.start() must run before finalize"
         committed_dataset = lance.LanceDataset.commit(
