@@ -684,6 +684,7 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
             self._table_uri,
             commit,
             read_version=None if self._transaction_properties else self._version,
+            enable_stable_row_ids=True if self._mode == "create" and self._enable_stable_row_ids else None,
             storage_options=self._storage_options,
             **self._namespace_commit_kwargs,
         )

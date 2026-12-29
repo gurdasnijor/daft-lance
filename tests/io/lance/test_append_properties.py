@@ -35,3 +35,17 @@ def test_reserved_transaction_property(tmp_path: Path) -> None:
             mode="append",
             transaction_properties={"daft.idempotence-key": "invalid"},
         )
+
+
+@pytest.mark.parametrize("stable", [True, False])
+def test_create_respects_row_id_mode_through_append_and_overwrite(tmp_path: Path, stable: bool) -> None:
+    uri = str(tmp_path / "target.lance")
+    frame = daft.from_pydict({"id": [1, 2]})
+    write_lance(frame, uri, enable_stable_row_ids=stable)
+    assert lance.dataset(uri).has_stable_row_ids == stable
+    write_lance(frame, uri, mode="append")
+    assert lance.dataset(uri).has_stable_row_ids == stable
+    write_lance(frame, uri, mode="overwrite")
+    ds = lance.dataset(uri)
+    assert ds.has_stable_row_ids == stable
+    assert ds.to_table()["id"].to_pylist() == [1, 2]
