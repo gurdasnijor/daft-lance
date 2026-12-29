@@ -49,3 +49,35 @@ def test_create_respects_row_id_mode_through_append_and_overwrite(tmp_path: Path
     ds = lance.dataset(uri)
     assert ds.has_stable_row_ids == stable
     assert ds.to_table()["id"].to_pylist() == [1, 2]
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_checkpoint_recovers_append_progress(tmp_path: Path, filtered: bool) -> None:
+    import json
+
+    from daft_lance.lance_data_sink import DAFT_CHECKPOINT_IDS, DAFT_IDEMPOTENCE_KEY
+
+    if not hasattr(getattr(daft.daft, "CheckpointFileFormat", None), "Lance"):
+        pytest.skip("Requires Daft with Lance checkpoint recovery")
+    source = tmp_path / "src.lance"
+    target = tmp_path / "dst.lance"
+    lance.write_dataset(pa.table({"id": [1]}), source)
+    lance.write_dataset(pa.table({"id": [0]}), target)
+    for _ in range(2):
+        store = daft.CheckpointStore((tmp_path / "checkpoints").as_uri())
+        rows = daft.read_lance(source, checkpoint=daft.CheckpointConfig(store, on="id"))
+        if filtered:
+            rows = rows.where(daft.col("id") > 1)
+        rows.write_lance(
+            target,
+            mode="append",
+            checkpoint=daft.IdempotentCommit(store, "batch"),
+            transaction_properties={"source_version": "1"},
+        )
+        ds = lance.dataset(target)
+        assert ds.version == 2
+        props = ds.read_transaction(2).transaction_properties
+        assert props["source_version"] == "1"
+        assert props[DAFT_IDEMPOTENCE_KEY] == "batch"
+        assert json.loads(props[DAFT_CHECKPOINT_IDS]) == [c.id for c in store.list_checkpoints()]
+        assert ds.to_table()["id"].to_pylist() == ([0] if filtered else [0, 1])
