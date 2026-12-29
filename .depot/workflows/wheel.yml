@@ -42,3 +42,15 @@ jobs:
           name: daft-lance-${{ github.sha }}
           path: dist/
           if-no-files-found: error
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          version: "0.12.23"
+          enable-cache: false
+      - name: Publish to Depot Packages
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          UV_PUBLISH_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+          UV_PUBLISH_URL: https://packages.depot.dev/720cz3mljc/pypi/daft/legacy/
+          UV_PUBLISH_CHECK_URL: https://packages.depot.dev/720cz3mljc/pypi/daft/simple/
+        run: uv publish dist/*.whl
