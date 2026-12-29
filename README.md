@@ -12,7 +12,9 @@ Connector changes require no Rust build.
 The [Daft fork](https://github.com/gurdasnijor/Daft/tree/main) records the connector
 commit it tests in [uv.lock](https://github.com/gurdasnijor/Daft/blob/main/uv.lock).
 Its wheel jobs cover native checkpoint recovery on Linux and macOS. This repository
-tests the connector against stock Daft. Both builds produce CI artifacts only.
+tests the connector against stock Daft. A successful push to main publishes the
+wheel to the private Daft repository in Depot Packages. Manual builds only produce
+CI artifacts.
 
 ## Install
 
