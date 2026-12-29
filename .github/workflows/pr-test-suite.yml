@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, empty-append-0.6.0]
 
 # Daft reads its telemetry opt-out at import time, so it has to be set before
 # the test process starts rather than from a conftest.
