@@ -285,3 +285,35 @@ def test_namespace_context_reconstruction(tmp_path: Path) -> None:
 
     assert sorted(_int_values(actual["id"])) == [3]
     assert actual.schema.names[-3:] == _ROW_META_NAMES
+
+
+def test_namespace_table_is_resolved_once_per_read(tmp_path: Path) -> None:
+    """Planning resolves a namespace table; neither endpoint nor the task describes it again."""
+    from daft_lance.namespace import get_or_create_namespace
+    from daft_lance.utils import construct_lance_dataset_handle
+
+    root = tmp_path / "namespace_root"
+    root.mkdir()
+    uri = str(root / "tbl.lance")
+    _write(pa.table({"id": [1, 2]}), uri)
+    _write(pa.table({"id": [3]}), uri, mode="append")
+
+    ns: dict[str, Any] = {
+        "namespace_impl": "dir",
+        "namespace_properties": {"root": str(root), "ops_metrics_enabled": "true"},
+    }
+    client = get_or_create_namespace(ns["namespace_impl"], ns["namespace_properties"])
+
+    def describes() -> int:
+        return client.retrieve_ops_metrics().get("describe_table", 0)
+
+    client.reset_ops_metrics()
+    construct_lance_dataset_handle(None, table_id=["tbl"], **ns)
+    one_handle = describes()
+    assert one_handle > 0
+
+    client.reset_ops_metrics()
+    frame = read_lance_changes(table_id=["tbl"], begin_version=1, end_version=2, **ns)
+    assert describes() == one_handle
+    assert sorted(_int_values(frame.to_arrow()["id"])) == [3]
+    assert describes() == one_handle
