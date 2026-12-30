@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import dataclasses
 import pathlib
 from collections.abc import Iterator
-from typing import Any, Literal
+from typing import Literal
 
 import lance
 
@@ -17,8 +18,8 @@ from daft.logical.schema import Schema
 from daft.recordbatch import RecordBatch
 
 from ._metadata import convert_lance_schema
-from .namespace import open_dataset_from_open_kwargs
-from .utils import LanceDatasetHandle, construct_lance_dataset_handle
+from .namespace import DatasetOpenContext
+from .utils import construct_lance_dataset_handle
 
 ChangeMode = Literal["inserted", "updated", "deleted"]
 
@@ -41,8 +42,7 @@ def _delta_result_schema(ds: lance.LanceDataset, mode: ChangeMode) -> pa.Schema:
 
 
 def _lance_delta_factory_function(
-    ds_uri: str,
-    open_kwargs: dict[str, Any] | None,
+    open_context: DatasetOpenContext,
     begin_version: int,
     end_version: int,
     mode: ChangeMode,
@@ -50,11 +50,13 @@ def _lance_delta_factory_function(
     """Stream one change mode for a pinned version range on a worker.
 
     The dataset is reopened at the pinned end version, so a commit landing
-    after planning cannot change either endpoint or the result.
+    after planning cannot change either endpoint or the result. It is reopened
+    from the location the driver resolved, so a namespace table is not
+    described again here.
     """
-    ds = open_dataset_from_open_kwargs(ds_uri, open_kwargs)
     if begin_version == end_version:
         return
+    ds = open_context.open_pinned()
     delta = ds.delta(begin_version=begin_version, end_version=end_version)
     if mode == "inserted":
         reader = delta.get_inserted_rows()
@@ -76,10 +78,10 @@ class LanceDeltaScanOperator(ScanOperator):
         begin_version: int,
         end_version: int,
         mode: ChangeMode,
-        open_kwargs: dict[str, Any] | None = None,
+        open_context: DatasetOpenContext,
     ):
         self._ds = ds
-        self._open_kwargs = dict(open_kwargs or {})
+        self._open_context = open_context
         self._begin_version = begin_version
         self._end_version = end_version
         self._mode = mode
@@ -120,8 +122,7 @@ class LanceDeltaScanOperator(ScanOperator):
             module=_lance_delta_factory_function.__module__,
             func_name=_lance_delta_factory_function.__name__,
             func_args=(
-                self._ds.uri,
-                self._open_kwargs,
+                self._open_context,
                 self._begin_version,
                 self._end_version,
                 self._mode,
@@ -232,28 +233,29 @@ def read_lance_changes(
 
     io_config = context.get_context().daft_planning_config.default_io_config if io_config is None else io_config
 
-    def _open(version: int) -> LanceDatasetHandle:
-        return construct_lance_dataset_handle(
-            uri,
-            version=version,
-            io_config=io_config,
-            block_size=block_size,
-            index_cache_size=index_cache_size,
-            metadata_cache_size_bytes=metadata_cache_size_bytes,
-            namespace_impl=namespace_impl,
-            namespace_properties=namespace_properties,
-            table_id=table_id,
-        )
-
     # Pin the end version on the driver; workers reopen exactly this snapshot.
-    end_handle = _open(end_version)
+    end_handle = construct_lance_dataset_handle(
+        uri,
+        version=end_version,
+        io_config=io_config,
+        block_size=block_size,
+        index_cache_size=index_cache_size,
+        metadata_cache_size_bytes=metadata_cache_size_bytes,
+        namespace_impl=namespace_impl,
+        namespace_properties=namespace_properties,
+        table_id=table_id,
+    )
     end_ds = end_handle.dataset
+
+    # The other opens of this read start from the location resolved above, so
+    # a namespace table is not described again for each of them.
+    open_context = end_handle.worker_open_context()
 
     # Resolve the begin endpoint too, so an unavailable or non-stable version
     # fails while planning rather than on a worker.
     begin_ds = None
     if begin_version < end_version:
-        begin_ds = _open(begin_version).dataset
+        begin_ds = dataclasses.replace(open_context, version=begin_version).open_pinned()
 
     # An empty range compares nothing, so it needs no stable row ids; otherwise
     # both endpoints must carry them or the comparison is meaningless.
@@ -269,7 +271,7 @@ def read_lance_changes(
         begin_version=begin_version,
         end_version=end_version,
         mode=mode,
-        open_kwargs=end_handle.open_kwargs,
+        open_context=open_context,
     )
     handle = ScanOperatorHandle.from_python_scan_operator(operator)
     builder = LogicalPlanBuilder.from_tabular_scan(scan_operator=handle)
