@@ -7,10 +7,12 @@ from ._blob import read_blobs, take_blobs, to_blob
 from ._lance import (
     compact_files,
     create_scalar_index,
+    create_vector_index,
     merge_columns,
     merge_columns_df,
     optimize_indices,
     read_lance,
+    update_columns,
     update_columns_df,
     write_lance,
 )
@@ -21,6 +23,7 @@ __all__ = [
     "UpdateColumnsResult",
     "compact_files",
     "create_scalar_index",
+    "create_vector_index",
     "merge_columns",
     "merge_columns_df",
     "optimize_indices",
@@ -29,6 +32,7 @@ __all__ = [
     "read_lance_changes",
     "take_blobs",
     "to_blob",
+    "update_columns",
     "update_columns_df",
     "write_lance",
 ]

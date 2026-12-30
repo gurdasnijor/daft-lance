@@ -28,6 +28,50 @@ pip install 'daft[lance]'
 
 ## Usage
 
+### Vector Search
+
+`read_lance` exposes Lance's `_distance` column as Float32 when `nearest` is
+set. Use `nearest.distance_range` to restrict the search before its Top-K
+cutoff, and sort explicitly when the output needs to be ordered.
+
+```python
+from daft import col
+from daft_lance import read_lance
+
+df = read_lance(
+    "data.lance",
+    default_scan_options={
+        "nearest": {
+            "column": "embedding",
+            "q": [0.0, 1.0],
+            "k": 10,
+            "metric": "l2",
+            "distance_range": (None, 0.5),
+        },
+        "filter": "category = 'news'",
+        "prefilter": True,
+    },
+)
+result = df.select("id", "_distance").sort("_distance")
+closer_matches = result.where(col("_distance") < 0.25)
+```
+
+With `prefilter=True`, Lance searches only rows where `category = 'news'`
+and returns up to 10 matches with distances strictly below `0.5`. Daft then
+filters those matches to distances below `0.25` for `closer_matches`.
+Putting the scalar filter in `default_scan_options` avoids a
+[Daft pushdown limitation](https://github.com/Eventual-Inc/Daft/issues/7753)
+when a single `where` combines scalar and `_distance` predicates with AND.
+
+For `distance_range`, the lower bound is
+inclusive, the upper bound is exclusive, and `None` leaves a side unbounded.
+For an inclusive cutoff of `0.5`, pass the next representable Float32 as the
+upper bound, for example `np.nextafter(np.float32(0.5), np.float32(np.inf)).item()`.
+
+Smaller distances rank first. L2 reports squared Euclidean distance, cosine
+reports one minus cosine similarity, dot reports one minus the dot product, and
+Hamming counts differing bits. Thresholds use the chosen metric's units.
+
 ### Compaction
 
 ```python
@@ -59,6 +103,23 @@ name: the segment commit retires the old overlapped segments in the same
 transaction as the new ones (the index type may change on a full rebuild;
 the column may not — drop the index or use a different name for that).
 `replace=False` rejects an existing name.
+
+Scalar and vector index builds partition the selected fragments by ascending
+fragment ID (dataset order) into `ceil(fragment_count / fragment_group_size)` non-empty segments
+(`fragment_group_size` defaults to 10). Within this fixed segment count,
+contiguous groups minimize the largest group's row count; the parameter is
+not a hard limit on fragments per group. If the initial partition has fewer
+segments, the heaviest splittable segment is repeatedly split near half its
+rows to avoid leaving a tail of single-fragment segments. To align boundaries
+across multiple indexes, build from the same dataset state with the same
+selected fragments and grouping parameters. Too many segments can increase
+index loading and query overhead, so avoid setting `fragment_group_size`
+too small.
+This preserves opportunities to compact adjacent small fragments within a
+segment, although compaction still cannot cross different index-coverage
+boundaries. Partial scalar builds may leave gaps between selected fragments.
+Existing indexes with interleaved coverage need a full rebuild with
+`replace=True` to adopt the new layout.
 
 #### Partial Builds and Incremental Backfill
 
@@ -118,6 +179,96 @@ returns the updated dataset; for a distributed rebuild use
 `ValueError`.
 
 
+### Vector Indexing
+
+Vector indexes (`IVF_FLAT`, `IVF_PQ`, `IVF_SQ`, `IVF_HNSW_FLAT`,
+`IVF_HNSW_PQ`, `IVF_HNSW_SQ`, `IVF_RQ`) are built distributed in three phases: the
+driver trains the global model once — IVF centroids (and the PQ codebook for
+PQ variants) via pylance's `IndicesBuilder` — then Daft workers each build one
+uncommitted index segment for their fragment batch with the shared model, and
+the coordinator commits all segments atomically. Segments built against the
+same shared model commit as one logical index. IVF_RQ also generates one shared
+RaBitQ rotation model on the coordinator and uses it in every segment.
+
+```python
+from daft_lance import create_vector_index
+
+create_vector_index("s3://bucket/my_dataset", column="vector", index_type="IVF_PQ", num_partitions=16)
+create_vector_index("s3://bucket/my_dataset", column="embedding", index_type="IVF_FLAT", metric="cosine")
+create_vector_index("s3://bucket/my_dataset", column="vector", index_type="IVF_RQ", num_partitions=16)
+```
+
+`replace` defaults to `False`, matching pylance's `create_index` — which,
+unlike its scalar counterpart `create_scalar_index` (default `True` above),
+defaults `replace` to `False`. An existing index name is refused unless
+`replace=True`, which rebuilds atomically (one manifest transaction retires
+the old segments and lands the new ones).
+
+`create_vector_index` always builds every fragment in the opened dataset version.
+Use `optimize_indices` after appending data: Lance reuses the existing index model,
+indexes uncovered fragments, and merges existing segments according to
+`num_indices_to_merge`. Setting that option to `0` builds a new segment without
+merging old segments. Full rebuilds remain distributed and use `replace=True`.
+With `replace=False`, a concurrent same-name index creation is rejected; ordinary
+data appends do not prevent the planned index commit.
+If another task indexes appended fragments outside the rebuild's planned
+snapshot, full replacement fails and must be retried to include those fragments.
+This prevents old model segments from surviving a full rebuild.
+
+**Breaking change — vector index migration:** `create_vector_index` no longer
+accepts `fragment_ids`, `ivf_centroids`, or `pq_codebook`, partial builds, or
+backfill/no-op requests. For an initial build, remove `fragment_ids` to create
+coverage for the full dataset. Once the index exists, replace calls that used `create_vector_index(..., fragment_ids=[...])`
+to cover appended data with:
+
+```python
+from daft_lance import optimize_indices
+
+optimize_indices("s3://bucket/my_dataset", indices=["vector_idx"], num_indices_to_merge=0)
+```
+
+Maintenance discovers uncovered fragments automatically; it needs neither a
+fragment list nor caller-supplied models. To retrain or replace the index, use
+`create_vector_index(..., replace=True)`. Scalar `fragment_ids` and backfill
+semantics are unchanged.
+
+HNSW builds accept `m`, `max_level`, and `ef_construction`. Each worker generates
+its own segment UUID, so `index_uuid` cannot be supplied.
+The coordinator always trains the shared IVF centroids and, for PQ types,
+the shared codebook; user-supplied models and `ivf_centroids_file` are not supported.
+PQ builds retain `num_bits` (default 8; 4 and 8 are supported by Lance). The same
+bit width is used for shared codebook training and every segment build.
+For IVF_RQ, `num_bits` defaults to 1 bit per vector dimension. The vector dimension
+must be divisible by 8; Lance validates supported configurations. The shared
+rotation model lets independently built RQ segments use consistent encoding and
+be merged by `optimize_indices`. `rabitq_model` is managed internally and cannot
+be supplied by callers. Omitting `num_bits` preserves the existing 8-bit PQ default.
+RQ is lossy: query recall depends on bit width and data. Use Lance nearest-query
+`refine_factor` to fetch more candidates and rerank them using original vectors.
+
+Training `sample_rate` is a multiplier, not a percentage: for example,
+4 IVF partitions and `sample_rate=32` require 128 rows; 8-bit PQ requires
+`256 * sample_rate` rows. The requested value is passed unchanged to Lance.
+Automatic sample reduction has been removed. If training reports insufficient
+data, lower the training parameters or provide more data. Calls that previously
+provided pre-trained models should omit them and let the build train its models.
+
+The SQ variants (`IVF_SQ`, `IVF_HNSW_SQ`) support multi-segment builds.
+Each segment uses its own SQ quantization metadata
+for queries. Independently built segments may have different quantization
+metadata even when they share IVF centroids; Lance rejects attempts to merge
+incompatible segments through `optimize_indices` with "vector index segments
+do not share quantizer metadata". Use `fragment_group_size` large enough to
+cover all fragments when a single segment is preferred. To consolidate
+an existing index, rebuild with that grouping and `replace=True`. Use
+`optimize_indices(..., num_indices_to_merge=0)` to add coverage without merging
+incompatible old SQ segments.
+
+Training runs in the coordinator process. Its memory footprint grows with
+`num_partitions * sample_rate * dimension` for IVF and
+`2**num_bits * sample_rate * dimension` for PQ.
+
+
 ### Column Merging
 
 ```python
@@ -153,6 +304,86 @@ later re-run, so callers should filter the input first when they need idempotent
 
 ### Column Updates
 
+Use a row-preserving transform to overwrite existing columns directly from the
+current Lance snapshot. `where` is evaluated before the transform, and Daft
+distributes work by fragment without grouping a user DataFrame:
+
+```python
+from daft_lance import update_columns
+
+result = update_columns(
+    "s3://bucket/my_dataset",
+    transform={"score": "raw_score * weight", "status": "'processed'"},
+    where="date >= DATE '2026-07-01'",
+)
+print(result.version, result.rows_updated)
+```
+
+`BatchUDF` transforms infer update columns from `output_schema`; use
+`read_columns` to restrict the source columns supplied to the UDF:
+
+```python
+import lance
+import pyarrow as pa
+from daft_lance import update_columns
+
+@lance.batch_udf(output_schema=pa.schema([pa.field("score", pa.int64())]))
+def compute_score(batch: pa.RecordBatch) -> pa.RecordBatch:
+    score = pa.compute.multiply(batch.column("raw_score"), batch.column("multiplier"))
+    return pa.record_batch([score], names=["score"])
+
+update_columns(
+    "s3://bucket/my_dataset",
+    transform=compute_score,
+    where="status = 'new'",
+    read_columns=["raw_score", "multiplier"],
+)
+```
+
+Regular Python callables receive Arrow record batches after filtering. They
+must declare `columns`, and return exactly those existing columns with the same
+row count and order:
+
+```python
+import pyarrow as pa
+from daft_lance import update_columns
+
+def compute_average(batch: pa.RecordBatch) -> pa.RecordBatch:
+    average = pa.compute.divide(batch.column("total"), batch.column("count"))
+    return pa.record_batch([average], names=["average"])
+
+update_columns(
+    "s3://bucket/my_dataset",
+    transform=compute_average,
+    columns=["average"],
+    read_columns=["total", "count"],
+    batch_size=8192,
+)
+```
+
+For a GPU-backed version of the callable above, request resources for each
+Daft transform worker. The actual worker count remains bounded by Ray's
+available resources. Include custom `ray_options` only when the Ray cluster
+advertises the named resource:
+
+```python
+update_columns(
+    "s3://bucket/my_dataset",
+    transform=compute_average,
+    columns=["average"],
+    read_columns=["total", "count"],
+    gpus=1,
+    cpus=2,
+    use_process=True,
+    max_concurrency=8,
+    ray_options={"resources": {"gpu_type_a10": 0.001}},
+)
+```
+
+`cpus=None`, `gpus=0`, `use_process=None`, and `ray_options=None` preserve
+Daft's defaults. These options apply only to transform workers; they are not
+needed by `update_columns_df`, whose input values have already been computed.
+
 Use a prepared Daft DataFrame to overwrite existing Lance columns while
 preserving row addresses and untouched column files:
 
@@ -186,14 +417,14 @@ left-outer join on `_rowaddr` and both failures are expressible in it: an
 address matching no live row updates nothing, and a repeated address updates
 its row once with one of the submitted values, chosen by row order rather than
 by any rule. Both are silent, and both still count towards `rows_updated`.
-Read the source from the snapshot you are updating (pass the same `version` if
-you pin one) rather than replaying an address list produced against an older
-snapshot, and make sure an upstream join cannot fan a row address out. The
-update itself is committed atomically using Lance `RewriteColumns`.
+Read the source immediately before updating rather than replaying an address
+list produced against an older snapshot, and make sure an upstream join cannot
+fan a row address out. The update itself is committed atomically using Lance
+`RewriteColumns`.
 
-Stable-row-ID datasets are rejected before any fragments are written because
-current pylance bindings cannot propagate the offsets required to advance
-`_row_last_updated_at_version` and keep CDF metadata correct.
+Stable-row-ID datasets are supported: each fragment rewrite propagates its
+matched physical offsets so Lance updates `_row_last_updated_at_version` and
+CDF metadata only for rows that actually changed.
 
 Fragments are rewritten in parallel, so a per-fragment failure can surface
 after other fragments have already written their new column files. Nothing is
@@ -243,7 +474,7 @@ Address Lance tables through a [Lance Namespace](https://lancedb.github.io/lance
 (catalog) instead of a raw URI. Pass `namespace_impl` + `namespace_properties` + `table_id`
 in place of `uri` — the namespace resolves the table's storage location and vends any storage
 credentials. This works across `read_lance`, `write_lance`, `merge_columns_df`,
-`update_columns_df`, `create_scalar_index`, and `compact_files`.
+`update_columns`, `update_columns_df`, `create_scalar_index`, and `compact_files`.
 
 ```python
 import daft
@@ -293,6 +524,34 @@ to 16 and can be tuned with the `DAFT_LANCE_NAMESPACE_CACHE_SIZE` environment va
 Native namespace support in `daft.read_lance` / `DataFrame.write_lance` is tracked in
 [Eventual-Inc/Daft#7282](https://github.com/Eventual-Inc/Daft/issues/7282); until that lands,
 use the `daft_lance` entry points shown above for namespace-addressed tables.
+
+## Environment Variables
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `DAFT_LANCE_NAMESPACE_CACHE_SIZE` | `16` | Namespace client cache size, read at import time. |
+| `DAFT_LANCE_SESSION_SHARING` | `true` | Share a process-local Lance Session for default opens and fragment writes. Set to `false` to restore Lance's per-open behavior. |
+| `DAFT_LANCE_METADATA_CACHE_SIZE_BYTES` | Lance default | Metadata capacity of the default shared Session, in bytes. |
+| `DAFT_LANCE_INDEX_CACHE_SIZE_BYTES` | Lance default | Index capacity of the default shared Session, in bytes. |
+
+### Shared Lance caches
+
+Daft-Lance shares one Lance Session per process by default. To compare behavior
+or troubleshoot, set `DAFT_LANCE_SESSION_SHARING=false`; set it to `true` (the
+default) to enable sharing.
+
+`DAFT_LANCE_METADATA_CACHE_SIZE_BYTES` and
+`DAFT_LANCE_INDEX_CACHE_SIZE_BYTES` set the corresponding cache capacities for
+the shared Session. Values must be nonnegative integers. Set them in both the
+driver and worker environments before the first dataset open. Each process has
+its own cache budget, shared across tables.
+
+These environment settings apply to default opens. Passing an explicit Lance
+Session or cache-size argument to an open uses that configuration independently.
+
+Use separate Sessions or processes if the same URI can refer to different data
+through different endpoints. Lance controls cache admission and eviction; reuse
+depends on the table's manifest format and available cache capacity.
 
 ## Migration
 
@@ -352,6 +611,11 @@ data = df.select("blob_column").to_pydict()["blob_column"][0]  # bytes
 `read_blobs` reads blobs in batches of `batch_size` rows (default 16) and holds a
 whole batch in memory. Filter rows before calling it, and raise `batch_size` only
 when blobs are small.
+For namespace datasets on distributed runners, pass the originating handle's
+`worker_open_context()` as `open_context` to preserve namespace credential refresh
+when the worker reopens the pinned dataset. Without it, `read_blobs` keeps the
+original Dataset closure behavior, including Lance's namespace-client serialization
+limitations.
 
 For large blobs where you only need part of each one on the native runner, use
 `take_blobs` and call `.read()` (or seek and read a range) on each handle:
