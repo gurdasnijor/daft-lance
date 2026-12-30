@@ -159,6 +159,51 @@ def test_already_logical_blob_via_pyarrow_path(tmp_path_factory: TempPathFactory
     assert [d["size"] for d in descriptors] == [5, 4, 13]
 
 
+def test_already_logical_blob_append(lance_path: str) -> None:
+    """A lance.blob.v2 column appends to a blob table, as a binary column does."""
+
+    def rows(ids: list[int], payloads: list[bytes | None]) -> daft.DataFrame:
+        return daft.from_arrow(
+            pa.table({"id": pa.array(ids, type=pa.int64()), "data": lance.blob.blob_array(payloads)})
+        )
+
+    rows([1, 2], [b"alpha", b"beta"]).write_lance(lance_path, data_storage_version="2.2").collect()
+    rows([3, 4], [b"gamma-payload", None]).write_lance(lance_path, mode="append").collect()
+    # A binary column still appends to the same table.
+    daft.from_pydict({"id": [5], "data": [b"fifth"]}).write_lance(lance_path, mode="append").collect()
+
+    _assert_logical_blob_field(lance_path, "data")
+    ds = lance.dataset(lance_path)
+    found = {row["id"]: row["_rowid"] for row in ds.to_table(columns=["id"], with_row_id=True).to_pylist()}
+    payloads = {}
+    for key in (1, 2, 3, 5):
+        with ds.take_blobs("data", ids=[found[key]])[0] as blob:
+            payloads[key] = blob.read()
+    assert payloads == {1: b"alpha", 2: b"beta", 3: b"gamma-payload", 5: b"fifth"}
+    assert ds.to_table(columns=["id"], filter="data IS NULL").to_pydict() == {"id": [4]}
+
+
+def test_to_blob(lance_path: str) -> None:
+    """to_blob gives a binary column the blob type, so create and append need no opt-in."""
+    from daft_lance import to_blob
+
+    def rows(ids: list[int], payloads: list[bytes | None]) -> daft.DataFrame:
+        return daft.from_pydict({"id": ids, "data": payloads}).select("id", to_blob(daft.col("data")).alias("data"))
+
+    rows([1, 2, 3], [b"alpha", None, b""]).write_lance(lance_path).collect()
+    rows([4], [b"delta"]).write_lance(lance_path, mode="append").collect()
+
+    _assert_logical_blob_field(lance_path, "data")
+    ds = lance.dataset(lance_path)
+    found = {row["id"]: row["_rowid"] for row in ds.to_table(columns=["id"], with_row_id=True).to_pylist()}
+    payloads = {}
+    for key in (1, 3, 4):
+        with ds.take_blobs("data", ids=[found[key]])[0] as blob:
+            payloads[key] = blob.read()
+    assert payloads == {1: b"alpha", 3: b"", 4: b"delta"}
+    assert ds.to_table(columns=["id"], filter="data IS NULL").to_pydict() == {"id": [2]}
+
+
 @pytest.mark.skip(
     reason=(
         "Writing kind=3 external-URI blobs from daft requires "

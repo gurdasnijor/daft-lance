@@ -430,7 +430,7 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         # with the same types: Lance does not check this at commit, and a mismatch
         # such as string vs large_string leaves the table unreadable.
         if self._write_mode == "append" and self._table_schema is not None:
-            return input_table.cast(self._blob.cast_target_schema(self._table_schema))
+            return input_table.cast(self._blob.cast_target_schema(self._table_schema, input_table.schema))
         target_schema = self._blob.cast_target_schema(self._pyarrow_schema)
         if not pa.Schema.equals(target_schema, input_table.schema):
             return input_table.cast(target_schema)
