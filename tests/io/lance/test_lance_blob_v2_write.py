@@ -183,6 +183,27 @@ def test_already_logical_blob_append(lance_path: str) -> None:
     assert ds.to_table(columns=["id"], filter="data IS NULL").to_pydict() == {"id": [4]}
 
 
+def test_to_blob(lance_path: str) -> None:
+    """to_blob gives a binary column the blob type, so create and append need no opt-in."""
+    from daft_lance import to_blob
+
+    def rows(ids: list[int], payloads: list[bytes | None]) -> daft.DataFrame:
+        return daft.from_pydict({"id": ids, "data": payloads}).select("id", to_blob(daft.col("data")).alias("data"))
+
+    rows([1, 2, 3], [b"alpha", None, b""]).write_lance(lance_path).collect()
+    rows([4], [b"delta"]).write_lance(lance_path, mode="append").collect()
+
+    _assert_logical_blob_field(lance_path, "data")
+    ds = lance.dataset(lance_path)
+    found = {row["id"]: row["_rowid"] for row in ds.to_table(columns=["id"], with_row_id=True).to_pylist()}
+    payloads = {}
+    for key in (1, 3, 4):
+        with ds.take_blobs("data", ids=[found[key]])[0] as blob:
+            payloads[key] = blob.read()
+    assert payloads == {1: b"alpha", 3: b"", 4: b"delta"}
+    assert ds.to_table(columns=["id"], filter="data IS NULL").to_pydict() == {"id": [2]}
+
+
 @pytest.mark.skip(
     reason=(
         "Writing kind=3 external-URI blobs from daft requires "

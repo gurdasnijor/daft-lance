@@ -377,6 +377,17 @@ df = daft.from_pydict({"id": [1, 2, 3], "data": [b"...", b"...", b"..."]})
 df.write_lance("s3://bucket/my_dataset", blob_columns=["data"]).collect()
 ```
 
+A column that already has the `lance.blob.v2` type is written as a blob without
+the opt-in. `to_blob` gives a binary column that type. Use it where the write is
+not yours to configure, such as a table created by a SQL statement:
+
+```python
+from daft_lance import to_blob
+
+session.attach_function(to_blob)
+session.sql("CREATE TABLE clips AS SELECT id, to_blob(data) AS data FROM staged")
+```
+
 ## Development
 
 Requires [uv](https://docs.astral.sh/uv/).
