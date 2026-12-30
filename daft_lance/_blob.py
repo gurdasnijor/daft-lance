@@ -239,17 +239,22 @@ class BlobV2WritePolicy:
         metadata = cast("dict[bytes | str, bytes | str] | None", table.schema.metadata)
         return pa.Table.from_arrays(new_arrays, schema=pa.schema(new_fields, metadata=metadata))
 
-    def cast_target_schema(self, reference: pa.Schema) -> pa.Schema:
+    def cast_target_schema(self, reference: pa.Schema, incoming: pa.Schema | None = None) -> pa.Schema:
         """Build a cast target where blob columns are kept as binary.
 
         The cast does not have to produce a lance.blob.v2 extension array;
-        ``wrap_table`` handles that conversion explicitly.
+        ``wrap_table`` handles that conversion explicitly. A column of
+        `incoming` that is already lance.blob.v2 keeps its type: it cannot be
+        cast to binary, and ``wrap_table`` leaves it alone.
         """
         if not self.enabled:
             return reference
+        logical = {f.name: f for f in incoming or [] if is_blob_v2_field(f)}
         new_fields = []
         for f in reference:
-            if f.name in self._column_set and is_blob_v2_field(f):
+            if f.name in logical:
+                new_fields.append(logical[f.name])
+            elif f.name in self._column_set and is_blob_v2_field(f):
                 storage = f.type.storage_type if isinstance(f.type, pa.ExtensionType) else pa.large_binary()
                 inner = (
                     storage if pa.types.is_binary(storage) or pa.types.is_large_binary(storage) else pa.large_binary()
