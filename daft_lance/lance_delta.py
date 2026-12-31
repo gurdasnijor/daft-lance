@@ -91,7 +91,13 @@ def _append_ranges(
     rows_per_task: int,
 ) -> Iterator[tuple[int, int]]:
     """An append preserves every existing row at its logical offset."""
-    history = end.delta(begin_version=begin.version, end_version=end.version).list_transactions()
+    delta = end.delta(begin_version=begin.version, end_version=end.version)
+    try:
+        history = delta.list_transactions()
+    except ValueError:
+        # Tagged endpoints can outlive intermediate versions. Lance can
+        # still compute the net delta, but we cannot prove it only appends.
+        return
     if len(history) != end.version - begin.version:
         return
     for tx in history:
@@ -158,7 +164,7 @@ class LanceDeltaScanOperator(ScanOperator):
         ]
 
     def to_scan_tasks(self, pushdowns: PyPushdowns) -> Iterator[ScanTask]:
-        for row_range in self._ranges or [None]:
+        for row_range in self._ranges or (None,):
             yield ScanTask.python_factory_func_scan_task(
                 module=_lance_delta_factory_function.__module__,
                 func_name=_lance_delta_factory_function.__name__,
