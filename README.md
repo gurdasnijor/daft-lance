@@ -453,6 +453,30 @@ deleted = daft_lance.read_lance_changes(
 )
 ```
 
+By default a change read produces one scan task. For append-only inputs,
+`rows_per_task` splits the new rows into disjoint ranges, even when one
+append produced a single fragment. For example, 100 inserted rows with
+`rows_per_task=10` produce ten scan tasks. Workers read the ranges at the
+pinned end version. Planning checks the intervening transactions and the
+two row counts. It does not collect payloads or row IDs on the driver.
+
+```python
+inserted = daft_lance.read_lance_changes(
+    "s3://bucket/my_dataset", begin_version=10, end_version=12, rows_per_task=10
+)
+```
+
+The split applies only to appends and insert-only updates. A range containing
+a deletion, replacement, compaction or missing intermediate version uses
+Lance's ordinary delta reader. The `updated` and `deleted` modes always use
+that reader. The number of bytes in a task still depends on row size.
+
+For [Daft checkpointing](https://docs.daft.ai/en/stable/use-case/checkpointing/),
+pass `checkpoint=daft.CheckpointConfig(store, on="id")` when the runner
+supports it and `id` uniquely identifies each input. Pair it with the same
+store on a checkpoint-capable sink. Pin the same interval on retry. A task
+interrupted before its checkpoint may repeat its work.
+
 Inserted and updated rows carry the dataset columns followed by `_rowid`,
 `_row_created_at_version`, and `_row_last_updated_at_version`. Deleted rows
 carry `_rowid` only. This reader reports net changes. Deleted IDs were live

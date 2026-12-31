@@ -9,7 +9,10 @@ import lance
 import pyarrow as pa
 import pytest
 
+import daft
 import daft_lance
+from daft.context import get_context
+from daft.daft import DistributedPhysicalPlan
 from daft_lance import read_lance_changes
 from daft_lance._metadata import convert_lance_schema
 from daft_lance.lance_delta import ChangeMode
@@ -70,6 +73,102 @@ def _live_rowids(uri: str, version: int) -> set[int]:
 def _deleted_ids(uri: str, begin: int, end: int) -> set[int]:
     arrow = read_lance_changes(uri, begin_version=begin, end_version=end, mode="deleted").to_arrow()
     return set(_int_values(arrow["_rowid"]))
+
+
+def _partitions(frame: daft.DataFrame) -> int:
+    # The native runner's public num_partitions returns None. Inspect the same
+    # physical plan used by the distributed runner without starting a cluster.
+    config = get_context().daft_execution_config
+    builder = frame._builder.optimize(config)
+    plan = DistributedPhysicalPlan.from_logical_plan_builder(builder._builder, "delta-scan", config)
+    return plan.num_partitions()
+
+
+def test_single_append_splits_one_fragment_and_pins_end(tmp_path: Path) -> None:
+    uri = str(tmp_path / "src.lance")
+    _write(pa.table({"id": pa.array([], type=pa.int64())}), uri)
+    _write(pa.table({"id": range(100)}), uri, mode="append")
+    assert len(lance.dataset(uri).get_fragments()) == 1
+    assert _partitions(read_lance_changes(uri, begin_version=1, end_version=2)) == 1
+    frame = read_lance_changes(uri, begin_version=1, end_version=2, rows_per_task=10)
+    _write(pa.table({"id": range(100, 110)}), uri, mode="append")
+    assert _partitions(frame) == 10
+    expected = pa.Table.from_batches(_pylance_batches(uri, 1, 2, "inserted"))
+    assert frame.to_arrow().sort_by("_rowid").equals(expected.sort_by("_rowid"))
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_ranges_after_prior_deletes_and_insert_only_merge(tmp_path: Path, compact: bool) -> None:
+    uri = str(tmp_path / "merged.lance")
+    ds = lance.write_dataset(
+        pa.table({"id": range(12)}), uri, max_rows_per_file=4, max_rows_per_group=4, enable_stable_row_ids=True
+    )
+    ds.delete("id IN (1, 6, 10)")
+    if compact:
+        ds.optimize.compact_files()
+    begin = ds.version
+    ds.merge_insert("id").when_not_matched_insert_all().execute(pa.table({"id": range(11, 22)}))
+    _write(pa.table({"id": range(22, 26)}), uri, mode="append")
+    end = lance.dataset(uri).version
+    frame = read_lance_changes(uri, begin_version=begin, end_version=end, rows_per_task=4)
+    # Ranges start at a logical row count including neither prior deletions nor
+    # writes after the pinned snapshot. The last task has only two rows.
+    lance.dataset(uri).update({"id": "0"}, where="id = 15")
+    lance.dataset(uri).delete("id = 14")
+    expected = pa.Table.from_batches(_pylance_batches(uri, begin, end, "inserted"))
+    assert _partitions(frame) == 4
+    assert frame.to_arrow().sort_by("_rowid").equals(expected.sort_by("_rowid"))
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_mixed_changes_use_native_delta(versioned_uri: str, mode: ChangeMode) -> None:
+    frame = read_lance_changes(versioned_uri, begin_version=1, end_version=5, mode=mode, rows_per_task=1)
+    assert _partitions(frame) == 1
+    expected = pa.Table.from_batches(_pylance_batches(versioned_uri, 1, 5, mode))
+    assert _sorted_rows(frame.to_arrow()) == _sorted_rows(expected)
+
+
+@pytest.mark.parametrize("invalid", [True, 0, -1, 1.5])
+def test_invalid_rows_per_task(versioned_uri: str, invalid: Any) -> None:
+    with pytest.raises((TypeError, ValueError), match="rows_per_task"):
+        read_lance_changes(versioned_uri, begin_version=1, end_version=2, rows_per_task=invalid)
+
+
+def test_checkpointed_split_delta(tmp_path: Path) -> None:
+    if not hasattr(getattr(daft.daft, "CheckpointFileFormat", None), "Lance"):
+        pytest.skip("Requires Daft with Lance checkpoint recovery")
+    source = str(tmp_path / "source.lance")
+    target = str(tmp_path / "target.lance")
+    table = pa.table({"id": range(10)})
+    _write(table.schema.empty_table(), source)
+    _write(table, source, mode="append")
+    _write(table.schema.empty_table(), target)
+    for _ in range(2):
+        store = daft.CheckpointStore((tmp_path / "batch").as_uri())
+        rows = read_lance_changes(
+            source, begin_version=1, end_version=2, rows_per_task=2, checkpoint=daft.CheckpointConfig(store, on="id")
+        )
+        assert _partitions(rows) == 5
+        rows.select("id").write_lance(target, mode="append", checkpoint=daft.IdempotentCommit(store, "batch"))
+    result = lance.dataset(target)
+    assert result.version == 2
+    assert result.to_table().sort_by("id").equals(table)
+
+
+def test_retained_endpoints_after_history_cleanup(tmp_path: Path) -> None:
+    uri = str(tmp_path / "tagged.lance")
+    _write(pa.table({"id": [1]}), uri)
+    lance.dataset(uri).tags.create("first", 1)
+    for i in range(2, 6):
+        _write(pa.table({"id": [i]}), uri, mode="append")
+    lance.dataset(uri).cleanup_old_versions(
+        older_than=datetime.timedelta(0), delete_unverified=True, error_if_tagged_old_versions=False
+    )
+    assert [v["version"] for v in lance.dataset(uri).versions()] == [1, 5]
+    frame = read_lance_changes(uri, begin_version=1, end_version=5, rows_per_task=1)
+    expected = pa.Table.from_batches(_pylance_batches(uri, 1, 5, "inserted"))
+    assert _partitions(frame) == 1
+    assert frame.to_arrow().sort_by("_rowid").equals(expected.sort_by("_rowid"))
 
 
 def test_public_export() -> None:
@@ -237,7 +336,7 @@ def test_compaction_does_not_look_like_deletion(tmp_path: Path) -> None:
     # compaction itself, and earlier deletions keep their ids.
     for mode in _MODES:
         arrow = read_lance_changes(
-            uri, begin_version=before_compaction, end_version=after_compaction, mode=mode
+            uri, begin_version=before_compaction, end_version=after_compaction, mode=mode, rows_per_task=1
         ).to_arrow()
         assert arrow.num_rows == 0
     assert _deleted_ids(uri, 1, after_compaction) == deleted_before
@@ -287,8 +386,11 @@ def test_namespace_context_reconstruction(tmp_path: Path) -> None:
     assert actual.schema.names[-3:] == _ROW_META_NAMES
 
 
-def test_namespace_table_is_resolved_once_per_read(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rows_per_task", [None, 1])
+def test_namespace_table_is_resolved_once_per_read(tmp_path: Path, rows_per_task: int | None) -> None:
     """Planning resolves a namespace table; neither endpoint nor the task describes it again."""
+    from lance.namespace import DirectoryNamespace
+
     from daft_lance.namespace import get_or_create_namespace
     from daft_lance.utils import construct_lance_dataset_handle
 
@@ -296,13 +398,15 @@ def test_namespace_table_is_resolved_once_per_read(tmp_path: Path) -> None:
     root.mkdir()
     uri = str(root / "tbl.lance")
     _write(pa.table({"id": [1, 2]}), uri)
-    _write(pa.table({"id": [3]}), uri, mode="append")
+    _write(pa.table({"id": [3, 4]}), uri, mode="append")
 
     ns: dict[str, Any] = {
         "namespace_impl": "dir",
         "namespace_properties": {"root": str(root), "ops_metrics_enabled": "true"},
     }
     client = get_or_create_namespace(ns["namespace_impl"], ns["namespace_properties"])
+
+    assert isinstance(client, DirectoryNamespace)
 
     def describes() -> int:
         return client.retrieve_ops_metrics().get("describe_table", 0)
@@ -313,7 +417,7 @@ def test_namespace_table_is_resolved_once_per_read(tmp_path: Path) -> None:
     assert one_handle > 0
 
     client.reset_ops_metrics()
-    frame = read_lance_changes(table_id=["tbl"], begin_version=1, end_version=2, **ns)
+    frame = read_lance_changes(table_id=["tbl"], begin_version=1, end_version=2, rows_per_task=rows_per_task, **ns)
     assert describes() == one_handle
-    assert sorted(_int_values(frame.to_arrow()["id"])) == [3]
+    assert sorted(_int_values(frame.to_arrow()["id"])) == [3, 4]
     assert describes() == one_handle
