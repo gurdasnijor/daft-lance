@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 import pathlib
 from collections.abc import Iterator
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import lance
 
@@ -12,6 +12,7 @@ from daft.api_annotations import PublicAPI
 from daft.daft import IOConfig, PyPartitionField, PyPushdowns, PyRecordBatch, ScanOperatorHandle, ScanTask
 from daft.dataframe import DataFrame
 from daft.dependencies import pa
+from daft.io._checkpoint import attach_checkpoint
 from daft.io.scan import ScanOperator
 from daft.logical.builder import LogicalPlanBuilder
 from daft.logical.schema import Schema
@@ -20,6 +21,9 @@ from daft.recordbatch import RecordBatch
 from ._metadata import convert_lance_schema
 from .namespace import DatasetOpenContext
 from .utils import construct_lance_dataset_handle
+
+if TYPE_CHECKING:
+    from daft.checkpoint import CheckpointConfig
 
 ChangeMode = Literal["inserted", "updated", "deleted"]
 
@@ -46,6 +50,7 @@ def _lance_delta_factory_function(
     begin_version: int,
     end_version: int,
     mode: ChangeMode,
+    row_range: tuple[int, int] | None = None,
 ) -> Iterator[PyRecordBatch]:
     """Stream one change mode for a pinned version range on a worker.
 
@@ -57,6 +62,18 @@ def _lance_delta_factory_function(
     if begin_version == end_version:
         return
     ds = open_context.open_pinned()
+    if row_range is not None:
+        offset, limit = row_range
+        reader = ds.scanner(
+            columns=[*ds.schema.names, *(field.name for field in _ROW_META_FIELDS)],
+            scan_in_order=True,
+            offset=offset,
+            limit=limit,
+        ).to_batches()
+        for batch in reader:
+            yield RecordBatch.from_arrow_record_batches([batch], batch.schema)._recordbatch
+        return
+
     delta = ds.delta(begin_version=begin_version, end_version=end_version)
     if mode == "inserted":
         reader = delta.get_inserted_rows()
@@ -68,8 +85,29 @@ def _lance_delta_factory_function(
         yield RecordBatch.from_arrow_record_batches([batch], batch.schema)._recordbatch
 
 
+def _append_ranges(
+    begin: lance.LanceDataset,
+    end: lance.LanceDataset,
+    rows_per_task: int,
+) -> Iterator[tuple[int, int]]:
+    """An append preserves every existing row at its logical offset."""
+    history = end.delta(begin_version=begin.version, end_version=end.version).list_transactions()
+    if len(history) != end.version - begin.version:
+        return
+    for tx in history:
+        op = tx.operation
+        if isinstance(op, lance.LanceOperation.Append):
+            continue
+        if isinstance(op, lance.LanceOperation.Update) and not op.removed_fragment_ids and not op.updated_fragments:
+            continue
+        return
+    stop = end.count_rows()
+    for start in range(begin.count_rows(), stop, rows_per_task):
+        yield start, min(rows_per_task, stop - start)
+
+
 class LanceDeltaScanOperator(ScanOperator):
-    """Streams the changes between two Lance versions as a single source task."""
+    """Read a pinned delta, optionally splitting its appended suffix across tasks."""
 
     def __init__(
         self,
@@ -79,7 +117,9 @@ class LanceDeltaScanOperator(ScanOperator):
         end_version: int,
         mode: ChangeMode,
         open_context: DatasetOpenContext,
+        ranges: list[tuple[int, int]],
     ):
+        self._ranges = ranges
         self._ds = ds
         self._open_context = open_context
         self._begin_version = begin_version
@@ -118,22 +158,18 @@ class LanceDeltaScanOperator(ScanOperator):
         ]
 
     def to_scan_tasks(self, pushdowns: PyPushdowns) -> Iterator[ScanTask]:
-        yield ScanTask.python_factory_func_scan_task(
-            module=_lance_delta_factory_function.__module__,
-            func_name=_lance_delta_factory_function.__name__,
-            func_args=(
-                self._open_context,
-                self._begin_version,
-                self._end_version,
-                self._mode,
-            ),
-            schema=self.schema()._schema,
-            num_rows=None,
-            size_bytes=None,
-            pushdowns=pushdowns,
-            stats=None,
-            source_name=self.display_name(),
-        )
+        for row_range in self._ranges or [None]:
+            yield ScanTask.python_factory_func_scan_task(
+                module=_lance_delta_factory_function.__module__,
+                func_name=_lance_delta_factory_function.__name__,
+                func_args=(self._open_context, self._begin_version, self._end_version, self._mode, row_range),
+                schema=self.schema()._schema,
+                num_rows=row_range[1] if row_range is not None else None,
+                size_bytes=None,
+                pushdowns=pushdowns,
+                stats=None,
+                source_name=self.display_name(),
+            )
 
 
 def _validate_version_range(begin_version: int, end_version: int) -> None:
@@ -169,6 +205,8 @@ def read_lance_changes(
     begin_version: int,
     end_version: int,
     mode: ChangeMode = "inserted",
+    rows_per_task: int | None = None,
+    checkpoint: CheckpointConfig | None = None,
     io_config: IOConfig | None = None,
     block_size: int | None = None,
     index_cache_size: int | None = None,
@@ -195,6 +233,9 @@ def read_lance_changes(
             returns existing rows whose values were rewritten inside it, and
             ``"deleted"`` returns only ``_rowid`` values that were live at
             ``begin_version`` and are absent at ``end_version``.
+        rows_per_task: Maximum rows per scan task for append-only inserted rows. Defaults
+            to one task. Mixed changes and other modes use Lance's delta reader.
+        checkpoint: Optional Daft checkpoint configuration for the input keys.
         io_config: A custom IOConfig to use when accessing Lance data. Defaults to None.
         block_size: Block size in bytes. Provide a hint for the size of the minimal I/O request.
         index_cache_size: Index cache size.
@@ -230,6 +271,11 @@ def read_lance_changes(
     if mode not in _CHANGE_MODES:
         raise ValueError(f"mode must be one of {_CHANGE_MODES}, got {mode!r}")
     _validate_version_range(begin_version, end_version)
+    if rows_per_task is not None:
+        if isinstance(rows_per_task, bool) or not isinstance(rows_per_task, int):
+            raise TypeError("rows_per_task must be an integer")
+        if rows_per_task <= 0:
+            raise ValueError("rows_per_task must be positive")
 
     io_config = context.get_context().daft_planning_config.default_io_config if io_config is None else io_config
 
@@ -264,6 +310,9 @@ def read_lance_changes(
         if begin_ds is not None:
             _require_stable_row_ids(begin_ds, begin_version)
 
+    ranges = []
+    if rows_per_task is not None and mode == "inserted" and begin_ds is not None:
+        ranges = list(_append_ranges(begin_ds, end_ds, rows_per_task))
     result_schema = _delta_result_schema(end_ds, mode)
     operator = LanceDeltaScanOperator(
         end_ds,
@@ -272,7 +321,8 @@ def read_lance_changes(
         end_version=end_version,
         mode=mode,
         open_context=open_context,
+        ranges=ranges,
     )
     handle = ScanOperatorHandle.from_python_scan_operator(operator)
     builder = LogicalPlanBuilder.from_tabular_scan(scan_operator=handle)
-    return DataFrame(builder)
+    return DataFrame(attach_checkpoint(builder, checkpoint))
